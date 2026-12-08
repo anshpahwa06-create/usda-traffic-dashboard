@@ -1,0 +1,20 @@
+{
+  "top_countries": [
+    "United States",
+    "China",
+    "India",
+    "Vietnam",
+    "Canada",
+    "Germany",
+    "Netherlands",
+    "Brazil"
+  ],
+  "dispersion": 79.81291900752814,
+  "median_lsess": 2.0969100130080562,
+  "n_fit": 9835,
+  "reference": {
+    "page": "Homepage",
+    "device": "desktop",
+    "country": "United States"
+  }
+}
