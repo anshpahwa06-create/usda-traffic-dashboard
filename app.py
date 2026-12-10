@@ -6,7 +6,6 @@ All numbers come from data/processed/*.csv, produced by pipeline/run_all.py.
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
 from agent import Facts, StrategyAgent, SUGGESTIONS, pct, num, PROC
@@ -15,7 +14,6 @@ GREEN, GOLD, RED, SAGE, GREY = "#1F4D36", "#E3A72F", "#C8553D", "#6E8B74", "#B3B
 PAGE_TO_SHEET = {"Homepage": "Homepage", "Press releases": "Press Release Page", "Radio": "Radio Page",
                  "Product of USA": "Product of USA Page", "Loans & grants": "Grants and Loans Page",
                  "Veterans": "Veterans", "Disaster resources": "Disaster Resources Page"}
-IN_SCOPE = ["Homepage", "Press releases", "Radio", "Product of USA", "Loans & grants", "Veterans"]
 PROFILE_COLORS = {"US desktop, returning": GREEN, "US desktop, first-time": SAGE, "US mobile, returning": GOLD,
                   "US mobile, first-time": "#D49A1F", "International visitors": RED, "Automated traffic": GREY}
 
@@ -28,83 +26,99 @@ def facts() -> Facts:
 
 
 @st.cache_data
-def table(name: str) -> pd.DataFrame:
-    return pd.read_csv(PROC / f"{name}.csv")
+def traffic():
+    return pd.read_csv(PROC / "daily_traffic.csv", parse_dates=["date"])
 
 
-def style(fig, height=380):
-    fig.update_layout(height=height, margin=dict(l=10, r=10, t=40, b=10), font=dict(size=13), plot_bgcolor="white",
-                      legend=dict(orientation="h", y=-0.2))
-    fig.update_yaxes(gridcolor="#E3EAE5")
-    return fig
+def chart(fig, container=st, height=365):
+    fig.update_layout(
+        height=height, margin=dict(l=12, r=12, t=48, b=16),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+    )
+    container.plotly_chart(fig, width="stretch")
+
+
+def summarize(rows, columns):
+    result = rows.groupby(columns, as_index=False, observed=True)[["sessions", "engaged"]].sum()
+    result["Engaged-session rate (%)"] = (100 * result.engaged / result.sessions).round(2)
+    return result
 
 
 F = facts()
-st.sidebar.title("USDA.gov analytics")
-view = st.sidebar.radio("View", ["Overview: all USDA pages", "Predictive drivers", "User profiles and recommendations",
-                                 "Content friction map", "Strategy agent"], key="view")
-st.sidebar.caption("Data: GSA Digital Analytics extracts, 8 Sep 2025 to 7 Sep 2026. Segment-level totals, not individual visitors. "
-                   "The extract holds seven pages; no other USDA sites were provided.")
+data = traffic()
+first, last = data.date.min().date(), data.date.max().date()
+st.sidebar.header("Filters")
+start = st.sidebar.date_input("Start date", first, min_value=first, max_value=last)
+end = st.sidebar.date_input("End date", last, min_value=first, max_value=last)
+st.sidebar.caption(f"Selected range: {start:%b %d, %Y} to {end:%b %d, %Y} (inclusive)")
+page_scope = st.sidebar.selectbox("USDA.gov page", ["All pages", *PAGE_TO_SHEET])
+traffic_scope = st.sidebar.selectbox("Traffic", ["All traffic", "Screened traffic", "Flagged bot-like traffic"])
+page_rows = data[data.date.between(pd.Timestamp(start), pd.Timestamp(end))]
+if page_scope != "All pages":
+    page_rows = page_rows[page_rows.page.eq(page_scope)]
+filtered = page_rows
+if traffic_scope != "All traffic":
+    filtered = filtered[filtered.bot_like.eq(traffic_scope == "Flagged bot-like traffic")]
+humans = page_rows[~page_rows.bot_like]
 
-# ------------------------------------------------------------------ overview
-if view.startswith("Overview"):
-    st.title("Overview: how USDA.gov is used, and how much of it is real")
-    ps = F.pages
-    c = st.columns(4)
-    c[0].metric("Sessions scored", num(F.total_sessions))
-    c[1].metric("Flagged bot-like", pct(F.bot_sessions / F.total_sessions), help="3 of 4 behavioral signals fire")
-    c[2].metric("Engagement, raw", pct(F.eng_raw, 1))
-    c[3].metric("Engagement, screened", pct(F.eng_screened, 1), delta=f"{(F.eng_screened - F.eng_raw) * 100:+.1f} pts")
-    pages_sel = st.multiselect("Pages", list(PAGE_TO_SHEET), default=list(PAGE_TO_SHEET))
-    mon = table("monthly")
-    mon = mon[mon.page.isin(pages_sel)].groupby("month")[["screened", "bot_like"]].sum().reset_index()
-    fig = go.Figure()
-    fig.add_bar(x=mon.month, y=mon.screened, name="Screened (human-like)", marker_color=GREEN)
-    fig.add_bar(x=mon.month, y=mon.bot_like, name="Flagged bot-like", marker_color=RED)
-    fig.update_layout(barmode="stack", title="Sessions per month (Sep 2026 covers 1 to 7 Sep only)")
-    st.plotly_chart(style(fig), width="stretch")
-    st.subheader("Engagement by page, before and after screening")
-    d = ps.copy()
-    fig = go.Figure()
-    fig.add_bar(x=d.page, y=d.eng_raw * 100, name="Raw", marker_color=SAGE)
-    fig.add_bar(x=d.page, y=d.eng_screened * 100, name="Screened", marker_color=GREEN)
-    fig.update_layout(barmode="group", yaxis_title="Engaged-session rate (%)")
-    st.plotly_chart(style(fig, 340), width="stretch")
-    show = d.assign(sessions=d.sessions.map(num), bot_like_share=d.bot_like_share.map(pct), eng_raw=d.eng_raw.map(lambda x: pct(x, 1)),
-                    eng_screened=d.eng_screened.map(lambda x: pct(x, 1)), exit_screened=d.exit_screened.map(pct))[
-        ["page", "sessions", "bot_like_share", "eng_raw", "eng_screened", "exit_screened"]]
-    show.columns = ["Page", "Sessions", "Flagged", "Engaged (raw)", "Engaged (screened)", "Exit rate (screened)"]
-    st.dataframe(show, hide_index=True, width="stretch")
-    a, b = st.columns(2)
-    dev = table("device_engagement")
-    dev = dev[dev.page.isin(pages_sel)].groupby("device").apply(lambda g: pd.Series(dict(sessions=g.sessions.sum(), eng=g.engaged.sum() / g.sessions.sum())), include_groups=False).reset_index()
-    a.plotly_chart(style(px.pie(dev, names="device", values="sessions", title="Screened sessions by device", color_discrete_sequence=[GREEN, GOLD, SAGE, GREY], hole=0.45), 320), width="stretch")
-    geo = table("geo_mix")
-    geo = geo[geo.page.isin(pages_sel)].groupby("region")[["sessions", "bot_like", "engaged"]].sum().reset_index()
-    geo["Screened"] = geo.sessions - geo.bot_like
-    fig = go.Figure()
-    fig.add_bar(x=geo.region, y=geo.Screened, name="Screened", marker_color=GREEN)
-    fig.add_bar(x=geo.region, y=geo.bot_like, name="Flagged", marker_color=RED)
-    fig.update_layout(barmode="stack", title="Sessions by region")
-    b.plotly_chart(style(fig, 320), width="stretch")
-    wk = table("weekday_engagement")
-    wk = wk[wk.page.isin(pages_sel)]
-    fig = px.bar(wk, x="page", y=wk.eng_rate * 100, color="day_type", barmode="group", color_discrete_map={"Weekday": GREEN, "Weekend": GOLD},
-                 title="Screened engagement, weekday vs weekend", labels={"y": "Engaged-session rate (%)"})
-    st.plotly_chart(style(fig, 340), width="stretch")
+st.title("USDA.gov Analytics")
+st.caption("Seven USDA.gov page extracts · September 8, 2025 to September 7, 2026 · Scored segments only")
+if start > end:
+    st.error("Choose an end date on or after the start date.")
+    st.stop()
 
-# ------------------------------------------------------------------ drivers
-elif view == "Predictive drivers":
+overview, pages, driver_tab, profile_tab, service_tab, bot_tab, agent_tab = st.tabs([
+    "Overview", "USDA.gov pages", "Predictive drivers", "User profiles", "Service gaps", "Bot screening", "Strategy agent",
+])
+
+with overview:
+    st.header("Traffic and engagement")
+    if filtered.empty:
+        st.info("No scored traffic matches these filters.")
+    else:
+        cols = st.columns(3)
+        sessions = filtered.sessions.sum()
+        cols[0].metric("Sessions", num(sessions))
+        cols[1].metric("Engaged sessions", num(filtered.engaged.sum()))
+        cols[2].metric("Engaged-session rate", pct(filtered.engaged.sum() / sessions, 1))
+        daily = filtered.assign(Traffic=filtered.bot_like.map({True: "Flagged bot-like", False: "Screened"}))
+        daily = summarize(daily, ["date", "Traffic"])
+        chart(px.bar(daily, x="date", y="sessions", color="Traffic", title="Daily sessions",
+                     color_discrete_map={"Screened": GREEN, "Flagged bot-like": RED}))
+        by_page = summarize(filtered, ["page"]).rename(columns={"page": "Page", "sessions": "Sessions", "engaged": "Engaged sessions"})
+        st.dataframe(by_page, hide_index=True, width="stretch")
+
+with pages:
+    st.header("Traffic by USDA.gov page")
+    page_names = list(PAGE_TO_SHEET) if page_scope == "All pages" else [page_scope]
+    for name, panel in zip(page_names, st.tabs(page_names)):
+        with panel:
+            st.subheader(name)
+            rows = filtered[filtered.page.eq(name)]
+            if rows.empty:
+                st.info("No scored traffic matches these filters for this page.")
+                continue
+            cols = st.columns(2)
+            cols[0].metric("Sessions", num(rows.sessions.sum()))
+            cols[1].metric("Engaged-session rate", pct(rows.engaged.sum() / rows.sessions.sum(), 1))
+            detail = summarize(rows, ["region", "device"])
+            chart(px.bar(detail, x="device", y="sessions", color="region", barmode="group",
+                         title="Sessions by device and region", color_discrete_sequence=[GREEN, GOLD]))
+            st.dataframe(detail.rename(columns={"region": "Region", "device": "Device", "sessions": "Sessions",
+                                                "engaged": "Engaged sessions"}), hide_index=True, width="stretch")
+
+with driver_tab:
+    st.caption("Model diagnostics reflect the original training and test samples. The scenario calculator uses the fitted model.")
     st.title("Predictive drivers of engagement")
     st.caption("Target: engaged-session rate of screened segments (GA4: 10+ seconds, 2+ page views or a conversion). "
                "Views, duration and events per session are excluded because they define engagement.")
     a, b = st.columns(2)
     d = F.drivers.sort_values("share_of_explained")
     fig = px.bar(d, x=d.share_of_explained * 100, y="factor", orientation="h", title="Ranked factors (share of explained deviance, %)", labels={"x": "% of explained deviance", "factor": ""}, color_discrete_sequence=[GREEN])
-    a.plotly_chart(style(fig, 360), width="stretch")
+    chart(fig, a)
     p = F.perm.sort_values("auc_drop")
     fig = px.bar(p, x="auc_drop", y="factor", orientation="h", title="Check: permutation importance (AUC drop)", labels={"auc_drop": "AUC drop", "factor": ""}, color_discrete_sequence=[GOLD])
-    b.plotly_chart(style(fig, 360), width="stretch")
+    chart(fig, b)
     st.info("Country and page dominate. Country partly reflects residual automation from some countries, so treat it as a screening signal as well as a visitor attribute. "
             "Weekend, volume spikes and returning share add smaller signal.")
     st.subheader("Model validation on unseen months")
@@ -137,21 +151,22 @@ elif view == "Predictive drivers":
         st.dataframe(o[["term", "odds_ratio"]], hide_index=True, width="stretch")
         st.caption(f"Confidence intervals are too narrow because segment-days are not independent (dispersion about {meta['dispersion']:.0f}); read effects as directional.")
 
-# ------------------------------------------------------------------ profiles
-elif view.startswith("User profiles"):
-    st.title("User profiles and service recommendations")
-    st.caption("Profiles combine the strongest visitor-level drivers (country, device, returning share) with the bot screen. "
-               "Each profile's engaged rate is its likelihood of successful self-service.")
+
+with profile_tab:
+    st.header("User profiles")
+    st.caption("Screened US traffic is grouped by device and returning-user share. A segment with at least 30% returning users is classified as returning. International visitors and flagged automation are tracked separately.")
+    if filtered.empty:
+        st.info("No profiles match these filters.")
+    else:
+        profile_rows = summarize(filtered, ["profile"])
+        chart(px.bar(profile_rows, x="profile", y="Engaged-session rate (%)", color="profile",
+                     color_discrete_map=PROFILE_COLORS, title="Engagement by profile").update_layout(showlegend=False))
+        st.dataframe(profile_rows.rename(columns={"profile": "Profile", "sessions": "Sessions", "engaged": "Engaged sessions"}),
+                     hide_index=True, width="stretch")
+
+    st.subheader("Original study recommendations")
+    st.caption("Priorities and projections use the original study period. They provide context for the filtered profile results above.")
     P = F.profiles
-    fig = go.Figure()
-    fig.add_bar(x=P.profile, y=P.eng_rate * 100, marker_color=[PROFILE_COLORS[x] for x in P.profile], text=[pct(x, 0) for x in P.eng_rate], textposition="outside")
-    fig.update_layout(title="Engaged-session rate by profile (%)", yaxis_range=[0, 100], showlegend=False)
-    st.plotly_chart(style(fig, 360), width="stretch")
-    show = P.assign(share=P.share_of_scored_sessions.map(lambda x: pct(x, 1)), eng=P.eng_rate.map(lambda x: pct(x, 1)), ex=P.exit_rate.map(pct),
-                    pred=P.pred_eng.map(lambda x: "" if pd.isna(x) else pct(x, 1)), ret=P.returning_share.map(pct))[
-        ["profile", "share", "eng", "ex", "ret", "pred", "description"]]
-    show.columns = ["Profile", "Share of sessions", "Engaged", "Exit rate", "Returning users", "Model-predicted", "Description"]
-    st.dataframe(show, hide_index=True, width="stretch")
     st.subheader("Service recommendation by profile")
     sel = st.selectbox("Profile", list(P.profile), key="prof_sel")
     r = F.recs[F.recs.profile == sel].iloc[0]
@@ -167,39 +182,66 @@ elif view.startswith("User profiles"):
     rr.columns = ["Priority", "Profile", "AI tool", "Action", "Engaged", "Sessions at stake"]
     st.dataframe(rr, hide_index=True, width="stretch")
 
-# ------------------------------------------------------------------ friction map
-elif view == "Content friction map":
-    st.title("Content friction map")
-    st.caption("Engaged-session rate for each profile on each page. Red cells are 5+ points below the page's screened average with 1,000+ sessions.")
-    Fm = F.friction[F.friction.profile != "Automated traffic"].copy()
-    pages_in = [p for p in IN_SCOPE if p in set(Fm.page)]
-    metric = st.radio("Show", ["Engaged-session rate (%)", "Gap versus page average (points)"], horizontal=True, key="fm_metric")
-    col = "eng_rate" if metric.startswith("Engaged") else "gap_pts"
-    Z = Fm.pivot(index="profile", columns="page", values=col).reindex(columns=pages_in)
-    Z = Z * (100 if col == "eng_rate" else 1)
-    N = Fm.pivot(index="profile", columns="page", values="sessions").reindex(columns=pages_in)
-    U = Fm.pivot(index="profile", columns="page", values="underserved").reindex(columns=pages_in)
-    base_txt = Z.round(0).astype("Int64").astype(str)
-    text = base_txt.where(N >= 1000, base_txt + "*").where(Z.notna(), "")
-    fig = go.Figure(go.Heatmap(z=Z.values, x=list(Z.columns), y=list(Z.index), text=text.values, texttemplate="%{text}",
-                               colorscale=[[0, RED], [0.5, "#F3EFE0"], [1, GREEN]], zmid=(55 if col == "eng_rate" else 0), hoverongaps=False))
-    fig.update_layout(title=metric + "   (* fewer than 1,000 sessions, read with care)")
-    st.plotly_chart(style(fig, 420), width="stretch")
-    st.subheader("Content gaps ranked by engaged sessions at stake")
-    u = Fm[Fm.underserved].sort_values("opportunity_engaged_sessions", ascending=False)
-    t = u.assign(sessions=u.sessions.map(num), eng=u.eng_rate.map(lambda x: pct(x, 1)), pg=u.page_screened_eng.map(lambda x: pct(x, 1)),
-                 gap=u.gap_pts.map(lambda x: f"{x:+.1f}"), opp=u.opportunity_engaged_sessions.map(num))[["page", "profile", "sessions", "eng", "pg", "gap", "opp"]]
-    t.columns = ["Page", "Profile", "Sessions", "Engaged", "Page average", "Gap (pts)", "Sessions at stake"]
-    st.dataframe(t, hide_index=True, width="stretch")
-    page = st.selectbox("Page detail", pages_in, key="fm_page")
-    d = Fm[Fm.page == page].sort_values("sessions", ascending=False)
-    fig = px.bar(d, x="profile", y="sessions", color="profile", color_discrete_map=PROFILE_COLORS, title=f"{page}: screened sessions by profile")
-    st.plotly_chart(style(fig, 320), width="stretch")
-    if page in ("Veterans", "Product of USA"):
-        st.warning("This page has thin data (long gaps with no sessions). Treat findings as tentative.")
 
-# ------------------------------------------------------------------ agent
-else:
+with service_tab:
+    st.header("Who is underserved, who is well served, and where")
+    st.caption("Service classifications use screened sessions within the selected dates and pages. The Traffic selector controls the traffic views. Engagement is a proxy for self-service success.")
+    with st.expander("How the service classifications work", expanded=True):
+        st.markdown(
+            "Compare each profile’s engaged sessions divided by its sessions with the screened engagement rate on the same USDA.gov page. "
+            "With at least 1,000 sessions, a gap of −5 percentage points or lower is **Underserved** and a gap of +5 points or higher is **Well served**. "
+            "Smaller gaps are **Near page average**. Profiles below 1,000 sessions are **Low volume**. "
+            "For underserved profiles, sessions at stake equals the session count multiplied by the absolute engagement gap."
+        )
+    if humans.empty:
+        st.info("No screened traffic is available for this selection.")
+    else:
+        baseline = summarize(humans, ["page"]).set_index("page")
+        baseline = baseline.engaged / baseline.sessions
+        gaps = summarize(humans, ["page", "profile", "region"])
+        gaps["Page average (%)"] = 100 * gaps.page.map(baseline)
+        delta = 100 * gaps.engaged / gaps.sessions - gaps["Page average (%)"]
+        gaps["Gap (points)"] = delta.round(2)
+        gaps["Service status"] = np.select(
+            [gaps.sessions.lt(1000), delta.le(-5 + 1e-9), delta.ge(5 - 1e-9)],
+            ["Low volume", "Underserved", "Well served"], default="Near page average",
+        )
+        gaps["Sessions at stake"] = (-delta / 100 * gaps.sessions).where(gaps["Service status"].eq("Underserved"), 0).round().astype(int)
+        status = st.selectbox("Service status", ["All classifications", "Underserved", "Well served", "Near page average", "Low volume"])
+        if status != "All classifications":
+            gaps = gaps[gaps["Service status"].eq(status)]
+        gaps = gaps.sort_values(["Sessions at stake", "sessions"], ascending=False)
+        if gaps.empty:
+            st.info("No profiles meet this classification in the selected dates and pages.")
+        else:
+            comparable = gaps[gaps["Service status"].ne("Low volume")]
+            if not comparable.empty:
+                chart(px.bar(comparable, x="Gap (points)", y="profile", color="Service status",
+                             facet_col="page", facet_col_wrap=3, orientation="h",
+                             color_discrete_map={"Underserved": RED, "Well served": GREEN, "Near page average": SAGE},
+                             hover_data=["region", "sessions"], title="Engagement gaps by page and profile"), height=560)
+            st.dataframe(gaps.rename(columns={"page": "USDA.gov page", "profile": "Profile", "region": "Region",
+                                             "sessions": "Sessions"}).drop(columns="engaged").round(2),
+                         hide_index=True, width="stretch")
+
+with bot_tab:
+    st.header("How we identify bot-like traffic")
+    st.markdown("The screen scores each daily page, country and device segment with at least 50 sessions. A segment is flagged if it meets **three or more** of these four rules:")
+    st.markdown(
+        "1. Average visit duration is under 5 seconds.\n"
+        "2. Total users per session is at least 0.98 and returning-user share is under 5%.\n"
+        "3. Events per session are under 4.\n"
+        "4. Volume is at least 200 sessions and at least 5× the typical daily volume for that page, country and device."
+    )
+    st.caption("Typical volume is the median daily session count for the original study period. Changing the dates filters the stored classifications. The screen estimates automation at the segment level.")
+    st.markdown("Use **Traffic** in the sidebar. **All traffic** includes both scored groups, **Screened traffic** excludes flagged segments, and **Flagged bot-like traffic** isolates them.")
+    if not page_rows.empty:
+        comparison = page_rows.assign(Traffic=page_rows.bot_like.map({True: "Flagged bot-like", False: "Screened"}))
+        st.dataframe(summarize(comparison, ["Traffic"]).rename(columns={"sessions": "Sessions", "engaged": "Engaged sessions"}),
+                     hide_index=True, width="stretch")
+
+with agent_tab:
+    st.caption("The agent uses the original study results.")
     st.title("Strategy agent")
     agent = StrategyAgent(F)
     import os
