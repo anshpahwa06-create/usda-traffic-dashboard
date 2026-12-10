@@ -44,6 +44,21 @@ def summarize(rows, columns):
     return result
 
 
+def service_gaps(rows):
+    baseline = summarize(rows, ["page"]).set_index("page")
+    baseline = baseline.engaged / baseline.sessions
+    gaps = summarize(rows, ["page", "profile", "region"])
+    gaps["Page average (%)"] = 100 * gaps.page.map(baseline)
+    delta = 100 * gaps.engaged / gaps.sessions - gaps["Page average (%)"]
+    gaps["Gap (points)"] = delta.round(2)
+    gaps["Service status"] = np.select(
+        [gaps.sessions.lt(1000), delta.le(-5 + 1e-9), delta.ge(5 - 1e-9)],
+        ["Low volume", "Underserved", "Well served"], default="Near page average",
+    )
+    gaps["Sessions at stake"] = (-delta / 100 * gaps.sessions).where(gaps["Service status"].eq("Underserved"), 0).round().astype(int)
+    return gaps
+
+
 F = facts()
 data = traffic()
 first, last = data.date.min().date(), data.date.max().date()
@@ -72,6 +87,71 @@ overview, pages, driver_tab, profile_tab, service_tab, bot_tab, agent_tab = st.t
 ])
 
 with overview:
+    st.header("How we separated bot-like traffic and found service gaps")
+    bot_intro, service_intro = st.columns(2)
+    with bot_intro:
+        st.subheader("1. How we flagged bot-like traffic")
+        st.markdown(
+            "We scored daily groups by **page, country and device** once they reached 50 sessions. "
+            "We flagged a group when **3 of 4 signals** fired: visits under 5 seconds, nearly all users new "
+            "(≥0.98 users per session and <5% returning), fewer than 4 events per session, or traffic at least "
+            "5× its usual median with 200+ sessions."
+        )
+        sensitivity = pd.DataFrame({
+            "Signals required": ["2 of 4", "3 of 4 (used)", "4 of 4"],
+            "Scored sessions flagged (%)": [59.2, 42.0, 26.1],
+        })
+        fig = px.bar(sensitivity, x="Signals required", y="Scored sessions flagged (%)",
+                     title="How the cutoff changes the result · full study", text_auto=".1f")
+        fig.update_traces(marker_color=[GREY, RED, GREY], textposition="outside")
+        fig.update_yaxes(range=[0, 70])
+        chart(fig, height=270)
+        st.markdown(
+            "**How we checked it.** A 2-signal cutoff flagged 59.2% of scored traffic and a 4-signal cutoff "
+            "flagged 26.1%. We used 3 signals as the middle threshold. An Isolation Forest fitted to the same "
+            "behavioral inputs also marked **88%** of flagged sessions as outliers. GA4 engagement was excluded "
+            "from the rules and used as a separate check: Homepage engagement was **0.6% flagged vs. 57% screened**. "
+            "We had no verified bot labels, so these checks show agreement and sensitivity. Accuracy remains unknown."
+        )
+    with service_intro:
+        st.subheader("2. Who was underserved or well served?")
+        st.markdown(
+            "After screening, we grouped visits by **region, device and returning-user share**. "
+            "We compared each profile’s engagement with the **screened average for the same USDA.gov page**. "
+            "With at least **1,000 sessions**, a gap of **−5 points or lower** is underserved and "
+            "**+5 points or higher** is well served. Engagement is a proxy for successful self-service."
+        )
+        if humans.empty:
+            st.info("No screened traffic matches the selected dates and pages.")
+        else:
+            gaps = service_gaps(humans)
+            under = gaps[gaps["Service status"].eq("Underserved")].nlargest(2, "Sessions at stake")
+            well = gaps[gaps["Service status"].eq("Well served")].nlargest(2, "Gap (points)")
+            highlighted = pd.concat([under, well]).sort_values("Gap (points)")
+            if highlighted.empty:
+                st.info("No profiles meet either service threshold for the selected dates and pages.")
+            else:
+                highlighted = highlighted.assign(
+                    Group=highlighted["page"] + " · " + highlighted["profile"],
+                )
+                fig = px.bar(
+                    highlighted, x="Gap (points)", y="Group", color="Service status", orientation="h",
+                    title="Where the largest service gaps show up",
+                    color_discrete_map={"Underserved": RED, "Well served": GREEN},
+                    hover_data=["region", "sessions", "Engaged-session rate (%)", "Page average (%)",
+                                "Sessions at stake"], labels={"Group": "", "Gap (points)": "Gap from page average (pp)"},
+                )
+                fig.add_vline(x=0, line_color=GREY)
+                fig.update_layout(showlegend=False)
+                chart(fig, height=270)
+                st.caption("Top underserved groups by sessions at stake and top well-served groups by engagement gap. Uses your selected dates and pages.")
+        st.markdown(
+            "**How we prioritize.** Sessions at stake = profile sessions × engagement shortfall. "
+            "For example, 10,000 sessions at 8 points below the page average translates to an estimated 800 "
+            "additional engaged sessions if the profile reached that average."
+        )
+
+    st.divider()
     st.header("Traffic and engagement")
     if filtered.empty:
         st.info("No scored traffic matches these filters.")
@@ -196,17 +276,7 @@ with service_tab:
     if humans.empty:
         st.info("No screened traffic is available for this selection.")
     else:
-        baseline = summarize(humans, ["page"]).set_index("page")
-        baseline = baseline.engaged / baseline.sessions
-        gaps = summarize(humans, ["page", "profile", "region"])
-        gaps["Page average (%)"] = 100 * gaps.page.map(baseline)
-        delta = 100 * gaps.engaged / gaps.sessions - gaps["Page average (%)"]
-        gaps["Gap (points)"] = delta.round(2)
-        gaps["Service status"] = np.select(
-            [gaps.sessions.lt(1000), delta.le(-5 + 1e-9), delta.ge(5 - 1e-9)],
-            ["Low volume", "Underserved", "Well served"], default="Near page average",
-        )
-        gaps["Sessions at stake"] = (-delta / 100 * gaps.sessions).where(gaps["Service status"].eq("Underserved"), 0).round().astype(int)
+        gaps = service_gaps(humans)
         status = st.selectbox("Service status", ["All classifications", "Underserved", "Well served", "Near page average", "Low volume"])
         if status != "All classifications":
             gaps = gaps[gaps["Service status"].eq(status)]
